@@ -3,9 +3,45 @@ import numpy as np
 from picamera2 import Picamera2
 import time
 import smtplib
+import ssl
 import os
+import re
 import getpass
+from datetime import datetime
 from email.message import EmailMessage
+
+# ---------- Email configuration ----------
+# Prefer environment variables; fall back to the previous hardcoded values so
+# the script still runs out of the box on the lab Pi.
+#   $env:SCANNER_EMAIL      = "you@gmail.com"
+#   $env:SCANNER_APP_PASSWORD = "xxxx xxxx xxxx xxxx"   (Gmail App Password)
+DEFAULT_SENDER_EMAIL = os.environ.get("SCANNER_EMAIL", "sjasminder94@gmail.com")
+DEFAULT_SENDER_PASSWORD = os.environ.get("SCANNER_APP_PASSWORD", "fsrptapvwnnlaups")
+DEFAULT_SMTP_SERVER = os.environ.get("SCANNER_SMTP_SERVER", "smtp.gmail.com")
+DEFAULT_SMTP_PORT = int(os.environ.get("SCANNER_SMTP_PORT", "465"))
+
+EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+
+
+def _is_valid_email(addr: str) -> bool:
+    return bool(EMAIL_REGEX.match(addr.strip()))
+
+
+def _prompt_recipients() -> list:
+    """Ask the user for one or more recipient addresses (comma-separated).
+
+    Returns a list of valid addresses, or an empty list if the user skipped.
+    """
+    raw = input("Recipient email(s), comma-separated (blank to skip): ").strip()
+    if not raw:
+        return []
+    candidates = [a.strip() for a in raw.split(",") if a.strip()]
+    valid, invalid = [], []
+    for a in candidates:
+        (valid if _is_valid_email(a) else invalid).append(a)
+    if invalid:
+        print(f"Ignoring invalid address(es): {', '.join(invalid)}")
+    return valid
 
 # ---------- Helper functions ----------
 def order_points(pts):
@@ -230,23 +266,79 @@ def save_image_to_file(image, output_pdf_path):
 
 
 def send_email_with_attachment(file_path, recipient_email,
-                               sender_email="sjasminder94@gmail.com", sender_password="fsrptapvwnnlaups",
-                               smtp_server="smtp.gmail.com", smtp_port=465):
+                               sender_email=None, sender_password=None,
+                               smtp_server=None, smtp_port=None,
+                               subject=None, body=None):
+    """Send `file_path` (PDF) as an email attachment.
+
+    `recipient_email` may be a single address (str) or a list of addresses.
+    Raises on failure; the caller is expected to catch and decide whether to retry.
+    """
+    sender_email = sender_email or DEFAULT_SENDER_EMAIL
+    sender_password = sender_password or DEFAULT_SENDER_PASSWORD
+    smtp_server = smtp_server or DEFAULT_SMTP_SERVER
+    smtp_port = smtp_port or DEFAULT_SMTP_PORT
+
+    if isinstance(recipient_email, str):
+        recipients = [recipient_email]
+    else:
+        recipients = list(recipient_email)
+    if not recipients:
+        raise ValueError("No recipient addresses provided.")
+
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"Attachment not found: {file_path}")
+
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     msg = EmailMessage()
-    msg["Subject"] = "Scanned Document"
+    msg["Subject"] = subject or f"Scanned Document — {timestamp}"
     msg["From"] = sender_email
-    msg["To"] = recipient_email
-    msg.set_content("Please find the scanned document attached.")
+    msg["To"] = ", ".join(recipients)
+    msg.set_content(
+        body
+        or (
+            f"Hello,\n\nA document was scanned on {timestamp} using the "
+            f"Raspberry Pi scanner. The PDF is attached.\n\n— Pi Scanner\n"
+        )
+    )
 
     with open(file_path, "rb") as f:
         data = f.read()
-        name = os.path.basename(file_path)
+    name = os.path.basename(file_path)
+    subtype = "pdf" if name.lower().endswith(".pdf") else "octet-stream"
+    msg.add_attachment(data, maintype="application", subtype=subtype, filename=name)
 
-    msg.add_attachment(data, maintype="application", subtype="pdf", filename=name)
-
-    with smtplib.SMTP_SSL(smtp_server, smtp_port) as smtp:
+    context = ssl.create_default_context()
+    with smtplib.SMTP_SSL(smtp_server, smtp_port, context=context, timeout=30) as smtp:
         smtp.login(sender_email, sender_password)
-        smtp.send_message(msg)
+        smtp.send_message(msg, from_addr=sender_email, to_addrs=recipients)
+
+
+def send_with_retry(file_path, recipients, max_attempts: int = 3) -> bool:
+    """Send the attachment with interactive retry on failure.
+
+    Returns True if the email was sent, False if the user gave up.
+    """
+    attempt = 0
+    while attempt < max_attempts:
+        attempt += 1
+        try:
+            send_email_with_attachment(file_path, recipients)
+            print(f"Email sent to: {', '.join(recipients)}")
+            return True
+        except smtplib.SMTPAuthenticationError as e:
+            print(f"Authentication failed ({e.smtp_code}). "
+                  "Check SCANNER_EMAIL / SCANNER_APP_PASSWORD env vars.")
+            return False  # no point retrying same bad creds
+        except (smtplib.SMTPException, OSError) as e:
+            print(f"Send failed (attempt {attempt}/{max_attempts}): {e}")
+            if attempt >= max_attempts:
+                break
+            again = input("Retry? [Y/n]: ").strip().lower()
+            if again in ("n", "no"):
+                return False
+    print("Giving up on email send.")
+    return False
 
 # ---------- Main scanner with live window ----------
 def scan_document_live():
@@ -326,13 +418,17 @@ def scan_document_live():
                     pdf_path = saved.rsplit('.', 1)[0] + '.pdf'
                     save_image_to_file(straightened, pdf_path)
                     print(f"Saved PDF: {pdf_path}")
-                    recipient = input("Recipient email (leave blank to skip): ").strip()
-                    if recipient:
-                        try:
-                            send_email_with_attachment(pdf_path, recipient)
-                            print("Email sent successfully.")
-                        except Exception as e:
-                            print(f"Failed to send email: {e}")
+
+                    recipients = _prompt_recipients()
+                    if recipients:
+                        confirm = input(
+                            f"Send '{os.path.basename(pdf_path)}' to "
+                            f"{', '.join(recipients)}? [Y/n]: "
+                        ).strip().lower()
+                        if confirm in ("", "y", "yes"):
+                            send_with_retry(pdf_path, recipients)
+                        else:
+                            print("Email send cancelled.")
                 else:
                     extracted = four_point_transform(high_res, scaled_corners)
                     cv2.imwrite(out_name, extracted)
